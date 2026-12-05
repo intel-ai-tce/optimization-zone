@@ -9,9 +9,6 @@ configure() (
     for name in PREFIX_TOKENS WARMUP_REQUESTS SEED; do
         [[ ${!name} =~ ^(0|[1-9][0-9]*)$ ]] || { echo "$name must be a nonnegative integer." >&2; return 2; }
     done
-    for name in IAXL_DSA_GD_ENABLE IAXL_QAT_ZIP_ENABLE IAXL_KV_COMPRESSION; do
-        [[ ${!name} =~ ^[01]$ ]] || { echo "$name must be 0 or 1." >&2; return 2; }
-    done
     [[ -n $MODEL ]] || { echo 'Set MODEL to the serving model ID.' >&2; return 2; }
 [[ -f "$IAXL_REPO/start.sh" && -f "$IAXL_REPO/examples/kvshrink-vllm-serve.sh" ]] || {
     printf 'Cannot find the IAXL launcher scripts under %s\n' "$IAXL_REPO" >&2
@@ -25,7 +22,7 @@ OUTPUT=$(mktemp -d "$(cd "$OUTPUT_ROOT" && pwd -P)/run.XXXXXX")
 
 # Each %%bash cell starts a fresh shell, so save the configuration here.
 {
-    for name in IAXL_REPO CONTAINER GPU REPETITIONS PROMPTS SEED OUTPUT MODEL MAX_MODEL_LEN PREFIX_TOKENS INPUT_TOKENS OUTPUT_TOKENS WARMUP_REQUESTS MAX_CONCURRENCY IAXL_DSA_GD_ENABLE IAXL_QAT_ZIP_ENABLE IAXL_KV_COMPRESSION KVSHRINK_DSA_DEVICES KVSHRINK_QAT_DEVICES; do
+    for name in IAXL_REPO CONTAINER GPU REPETITIONS PROMPTS SEED OUTPUT MODEL MAX_MODEL_LEN PREFIX_TOKENS INPUT_TOKENS OUTPUT_TOKENS WARMUP_REQUESTS MAX_CONCURRENCY KVSHRINK_DSA_DEVICES KVSHRINK_QAT_DEVICES; do
         printf '%s=%q\n' "$name" "${!name}"
     done
 } > .iaxl-32b.env
@@ -144,10 +141,6 @@ start_server() {
         mkdir -p "$1"
         command -v setsid >/dev/null
     ' bash "$dir" "$port" || return
-    local dsa=0 qat=0 compression=0
-    if (( mode )); then
-        dsa=$IAXL_DSA_GD_ENABLE qat=$IAXL_QAT_ZIP_ENABLE compression=$IAXL_KV_COMPRESSION
-    fi
     docker exec -d -w "$IAXL_REPO" "$CONTAINER" setsid bash -c '
         set -e -o pipefail
         repo=$PWD mode=$1 dir=$2 gpu=$3 port=$4
@@ -184,7 +177,7 @@ start_server() {
                 export KVSHRINK_QAT_DEVICES="${11:-$gpu}"
                 export IAXL_QAT_DEVICES="$KVSHRINK_QAT_DEVICES"
             fi
-        elif (( mode )); then
+        else
             if (( IAXL_DSA_GD_ENABLE )) && [[ -n ${10} ]]; then
                 export KVSHRINK_DSA_DEVICES="${10}"
             fi
@@ -363,7 +356,18 @@ awk -F '\t' '
 printf 'Chart: %s/speedup-ratios.svg\n' "$OUTPUT"
 )
 
+validate_accelerators() {
+    local name
+    for name in IAXL_DSA_GD_ENABLE IAXL_QAT_ZIP_ENABLE IAXL_KV_COMPRESSION; do
+        [[ ${!name-} =~ ^[01]$ ]] || { echo "$name must be exported as 0 or 1 in the launch cell." >&2; return 2; }
+    done
+}
+
 action=${1:-}
+# Capture launch settings before reading persisted workload settings.
+dsa=${IAXL_DSA_GD_ENABLE-}
+qat=${IAXL_QAT_ZIP_ENABLE-}
+compression=${IAXL_KV_COMPRESSION-}
 if [[ $action == configure ]]; then
     configure
     exit
@@ -390,6 +394,10 @@ case "$action" in
             *) echo "Unknown layout: $layout" >&2; exit 2 ;;
         esac
         port=$((8000 + ${gpu:-0}))
+        if [[ $step == start-baseline || $step == switch ]]; then
+            IAXL_DSA_GD_ENABLE="$dsa" IAXL_QAT_ZIP_ENABLE="$qat" \
+                IAXL_KV_COMPRESSION="$compression" validate_accelerators
+        fi
         case "$step" in
             start-baseline) start_server 0 "$gpu"; wait_server 0 "$gpu" ;;
             benchmark-baseline) benchmark "$section" off "$port" ;;
