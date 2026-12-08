@@ -46,22 +46,18 @@ wait_for_api() {
   return 1
 }
 
-benchmark() {
+prepare_benchmark() {
   CONTAINER_ID=$(container_id)
   binding=$(docker port "$CONTAINER_ID" 8000/tcp)
   served_model=$(api_model "$binding")
   tokenizer=$(docker inspect --format '{{index .Config.Labels "vllm.recipes.model"}}' "$CONTAINER_ID")
 
-  INPUT_TOKENS=2048
-  OUTPUT_TOKENS=128
-  MAX_CONCURRENCY=${1:-1}
   if [[ ! "$MAX_CONCURRENCY" =~ ^[1-9][0-9]*$ ]]; then
     echo "Max concurrency must be a positive integer." >&2
     return 2
   fi
   TTFT_SLA_MS=10000
   TPOT_SLA_MS=100
-  NUM_PROMPTS=100
   NUM_WARMUPS=3
   SEED=42
   mkdir -p benchmark-results
@@ -69,29 +65,9 @@ benchmark() {
   trap 'rm -rf -- "$work_dir"' EXIT
   remote_file="/tmp/vllm-bench-${work_dir##*.}.json"
 
-  docker exec "$CONTAINER_ID" vllm bench serve \
-    --backend vllm \
-    --base-url http://127.0.0.1:8000 \
-    --endpoint /v1/completions \
-    --model "$served_model" \
-    --tokenizer "$tokenizer" \
-    --dataset-name random \
-    --random-input-len "$INPUT_TOKENS" \
-    --random-output-len "$OUTPUT_TOKENS" \
-    --random-range-ratio 0 \
-    --ignore-eos \
-    --num-prompts "$NUM_PROMPTS" \
-    --num-warmups "$NUM_WARMUPS" \
-    --request-rate inf \
-    --max-concurrency "$MAX_CONCURRENCY" \
-    --percentile-metrics ttft,tpot,itl \
-    --metric-percentiles 99 \
-    --goodput "ttft:$TTFT_SLA_MS" "tpot:$TPOT_SLA_MS" \
-    --seed "$SEED" \
-    --save-result \
-    --result-dir /tmp \
-    --result-filename "${remote_file##*/}"
+}
 
+save_benchmark_result() {
   docker cp "$CONTAINER_ID:$remote_file" "$work_dir/metrics.json"
   docker exec "$CONTAINER_ID" rm -f "$remote_file"
   image_id=$(docker inspect --format '{{.Image}}' "$CONTAINER_ID")
@@ -155,14 +131,15 @@ compare() {
     end'
 }
 
-case "${1:-}" in
-  check) check ;;
-  wait) wait_for_api ;;
-  benchmark) benchmark "${2:-1}" ;;
-  cleanup) cleanup ;;
-  compare) compare ;;
-  *)
-    echo "Usage: bash vllm-recipes-benchmark.sh {check|wait|benchmark [max-concurrency]|cleanup|compare}" >&2
-    exit 2
-    ;;
-esac
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "${1:-}" in
+    check) check ;;
+    wait) wait_for_api ;;
+    cleanup) cleanup ;;
+    compare) compare ;;
+    *)
+      echo "Usage: bash vllm-recipes-benchmark.sh {check|wait|cleanup|compare}" >&2
+      exit 2
+      ;;
+  esac
+fi
