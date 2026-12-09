@@ -106,9 +106,16 @@ cleanup() {
 }
 
 compare() {
-  local comparison
+  local latency_stat=${LATENCY_STAT:-median}
+  local latency_label comparison
+  case "$latency_stat" in
+    median) latency_label=Median ;;
+    p99) latency_label=P99 ;;
+    *) echo "LATENCY_STAT must be median or p99." >&2; return 2 ;;
+  esac
   comparison=$(jq -n -r --slurpfile ref benchmark-results/local.json \
-    --slurpfile peer benchmark-results/peer.json '
+    --slurpfile peer benchmark-results/peer.json \
+    --arg stat "$latency_stat" --arg label "$latency_label" '
     def row($label; $a; $b):
       if (($a | type) != "number" or ($b | type) != "number") then
         error("Missing numeric metric: " + $label)
@@ -132,8 +139,8 @@ compare() {
       "B: \($b.host) (\($b.timestamp))",
       (["Metric", "A", "B", "B vs A"] | @tsv),
       row("SLA goodput (req/s)"; $a.metrics.request_goodput; $b.metrics.request_goodput),
-      row("P99 TTFT (ms)"; $a.metrics.p99_ttft_ms; $b.metrics.p99_ttft_ms),
-      row("P99 TPOT (ms)"; $a.metrics.p99_tpot_ms; $b.metrics.p99_tpot_ms),
+      row("\($label) TTFT (ms)"; $a.metrics[$stat + "_ttft_ms"]; $b.metrics[$stat + "_ttft_ms"]),
+      row("\($label) TPOT (ms)"; $a.metrics[$stat + "_tpot_ms"]; $b.metrics[$stat + "_tpot_ms"]),
       row("P99 ITL (ms)"; $a.metrics.p99_itl_ms; $b.metrics.p99_itl_ms)
     end')
   render_comparison "$comparison"
