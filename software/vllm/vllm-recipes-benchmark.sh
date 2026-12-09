@@ -2,6 +2,8 @@
 set -euo pipefail
 
 CID_FILE=.vllm-recipes-benchmark.cid
+TTFT_SLA_MS=${TTFT_SLA_MS:-3000}
+TPOT_SLA_MS=${TPOT_SLA_MS:-100}
 
 container_id() {
   if [[ ! -s "$CID_FILE" ]]; then
@@ -47,6 +49,10 @@ wait_for_api() {
 }
 
 prepare_benchmark() {
+  if [[ ! "$TTFT_SLA_MS" =~ ^[1-9][0-9]*$ || ! "$TPOT_SLA_MS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "TTFT_SLA_MS and TPOT_SLA_MS must be positive integers in milliseconds." >&2
+    return 2
+  fi
   CONTAINER_ID=$(container_id)
   binding=$(docker port "$CONTAINER_ID" 8000/tcp)
   served_model=$(api_model "$binding")
@@ -56,8 +62,6 @@ prepare_benchmark() {
     echo "Max concurrency must be a positive integer." >&2
     return 2
   fi
-  TTFT_SLA_MS=10000
-  TPOT_SLA_MS=100
   NUM_WARMUPS=3
   SEED=42
   mkdir -p benchmark-results
@@ -102,7 +106,8 @@ cleanup() {
 }
 
 compare() {
-  jq -n -r --slurpfile ref benchmark-results/local.json \
+  local comparison
+  comparison=$(jq -n -r --slurpfile ref benchmark-results/local.json \
     --slurpfile peer benchmark-results/peer.json '
     def row($label; $a; $b):
       if (($a | type) != "number" or ($b | type) != "number") then
@@ -114,13 +119,15 @@ compare() {
       end;
     $ref[0] as $a | $peer[0] as $b |
     if $a.workload != $b.workload then error("Benchmark workloads differ")
-    elif $a.workload.sla_ms != {ttft: 10000, tpot: 100}
-      then error("Rerun both benchmarks with the configured SLA")
+    elif ([$a.workload.sla_ms.ttft, $a.workload.sla_ms.tpot] |
+          any(type != "number" or . <= 0))
+      then error("Both exports must include valid SLA thresholds")
     elif $a.image_id != $b.image_id then error("Docker image IDs differ")
     elif ($a.metrics.completed != $a.workload.requests or
           $b.metrics.completed != $b.workload.requests)
       then error("One or both runs did not complete all measured requests")
     else
+      ([$a.workload.sla_ms.ttft, $a.workload.sla_ms.tpot] | @tsv),
       "A: \($a.host) (\($a.timestamp))",
       "B: \($b.host) (\($b.timestamp))",
       (["Metric", "A", "B", "B vs A"] | @tsv),
@@ -128,7 +135,46 @@ compare() {
       row("P99 TTFT (ms)"; $a.metrics.p99_ttft_ms; $b.metrics.p99_ttft_ms),
       row("P99 TPOT (ms)"; $a.metrics.p99_tpot_ms; $b.metrics.p99_tpot_ms),
       row("P99 ITL (ms)"; $a.metrics.p99_itl_ms; $b.metrics.p99_itl_ms)
-    end'
+    end')
+  render_comparison "$comparison"
+}
+
+render_comparison() {
+  python3 - "$1" <<'PYTHON'
+import sys
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+sla, instance_a, instance_b, _, *rows = sys.argv[1].splitlines()
+ttft, tpot = sla.split("\t")
+svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="780" height="475" viewBox="0 0 780 475">',
+       '<rect width="780" height="475" fill="white"/>',
+       '<g font-family="sans-serif" fill="#172b4d">']
+
+def label(x, y, value, size=14):
+    svg.append(f'<text x="{x}" y="{y}" font-size="{size}">{escape(value)}</text>')
+
+label(20, 28, "vLLM benchmark comparison", 20)
+label(20, 52, f"Goodput SLA: TTFT ≤ {ttft} ms, TPOT ≤ {tpot} ms")
+label(20, 75, instance_a)
+label(20, 96, instance_b)
+for index, row in enumerate(rows):
+    metric, a, b, delta = row.split("\t")
+    values = (float(a), float(b))
+    scale = max(values) or 1
+    y = 123 + index * 88
+    label(20, y, f"{metric}   |   B vs A: {delta}", 16)
+    for offset, (name, color, value) in enumerate(zip(("A", "B"), ("#2463a3", "#008579"), values)):
+        bar_y = y + 9 + offset * 22
+        width = 570 * value / scale
+        label(20, bar_y + 13, name)
+        svg.append(f'<rect x="46" y="{bar_y}" width="{width:.2f}" height="16" fill="{color}"/>')
+        label(56 + width, bar_y + 13, f"{value:.6g}")
+svg.append("</g></svg>")
+output = Path("benchmark-results/comparison.svg")
+output.write_text("\n".join(svg) + "\n", encoding="utf-8")
+print(f"Open {output} in Jupyter's file browser to view the bar charts.")
+PYTHON
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
